@@ -8,11 +8,12 @@
 //     the caller's goroutine. RecordVisit enqueues to a single writer
 //     goroutine that folds queued visits into one transaction: one fsync
 //     amortized over up to maxBatch rows.
+//
 //   - Counting by scanning is O(rows) — so the count lives in an atomic,
 //     seeded by one scan at Open and bumped as visits are accepted.
 //
-//	RecordVisit ──> msgCh ──> writer goroutine ──> one Txn per batch ──> fsync
-//	VisitCount  ──> atomic load (no engine touch)
+//     RecordVisit ──> msgCh ──> writer goroutine ──> one Txn per batch ──> fsync
+//     VisitCount  ──> atomic load (no engine touch)
 //
 // # Write mode
 //
@@ -181,15 +182,39 @@ func (s *Store) RecordVisit(path string) error {
 
 // Flush blocks until every visit enqueued before the call is committed.
 // Used by tests and anywhere read-your-write on the table itself matters.
+//
+// Both waits also watch writerDone, because the closed check alone cannot rule
+// out a concurrent Close: a barrier can still land behind the stop message,
+// where no writer is left to release it, and Flush would block forever.
+//
+//	Flush: closed? no ─────────────────> send barrier ─> wait ... forever
+//	Close:            closed=true, send stop ─> writer exits
 func (s *Store) Flush() error {
 	if s.closed.Load() {
 		return serr.New("store is closed")
 	}
 
 	barrier := make(flushReq)
-	s.msgCh <- barrier
-	<-barrier
-	return nil
+	select {
+	case s.msgCh <- barrier:
+	case <-s.writerDone: // the queue may be full with nobody draining it
+		return serr.New("store closed before flush")
+	}
+
+	select {
+	case <-barrier:
+		return nil
+	case <-s.writerDone:
+		// The writer releases the barriers it holds before it exits, so both
+		// channels can be ready here and select picks at random. Look again,
+		// so that a flush that did complete is not reported as a failure.
+		select {
+		case <-barrier:
+			return nil
+		default:
+			return serr.New("store closed before flush")
+		}
+	}
 }
 
 // writer is the single goroutine that owns table writes. It greedily drains
@@ -291,6 +316,12 @@ func (s *Store) VisitCount() int {
 // no index, no sort. Visits still in the write queue are not yet visible;
 // call Flush first when that matters.
 func (s *Store) RecentVisits(limit int) (visits []Visit, err error) {
+	// The loop checks the limit after appending, so that it stops without
+	// fetching a row it will not use; asking for none has to be handled here.
+	if limit <= 0 {
+		return nil, nil
+	}
+
 	for row, scanErr := range s.eng.ScanRangeRev(visitsTable, nil, nil, false) {
 		if scanErr != nil {
 			return nil, serr.Wrap(scanErr, "scanning recent visits")

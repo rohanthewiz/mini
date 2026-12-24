@@ -3,6 +3,7 @@ package store
 import (
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func openTestStore(t *testing.T) *Store {
@@ -136,5 +137,51 @@ func TestClosedStoreRejectsWrites(t *testing.T) {
 	}
 	if err = st.Flush(); err == nil {
 		t.Fatal("Flush after Close should error")
+	}
+}
+
+// TestFlushBehindCloseReturns reproduces, without the timing, a Flush that
+// passes the closed check and then loses the race with Close: its barrier
+// lands behind the stop message. It must report that, not block forever.
+func TestFlushBehindCloseReturns(t *testing.T) {
+	st := openTestStore(t)
+
+	// The state a concurrent Close leaves for that Flush: the writer is gone,
+	// and closed was still false when Flush looked.
+	st.msgCh <- stopMsg{}
+	<-st.writerDone
+
+	flushed := make(chan error, 1)
+	go func() { flushed <- st.Flush() }()
+
+	select {
+	case err := <-flushed:
+		if err == nil {
+			t.Fatal("Flush reported success with no writer running")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Flush blocked with no writer running")
+	}
+}
+
+// TestRecentVisitsLimitZero: asking for no rows returns none.
+func TestRecentVisitsLimitZero(t *testing.T) {
+	st := openTestStore(t)
+
+	if err := st.RecordVisit("/"); err != nil {
+		t.Fatalf("record visit: %v", err)
+	}
+	if err := st.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+
+	for _, limit := range []int{0, -1} {
+		visits, err := st.RecentVisits(limit)
+		if err != nil {
+			t.Fatalf("RecentVisits(%d): %v", limit, err)
+		}
+		if len(visits) != 0 {
+			t.Fatalf("RecentVisits(%d) returned %d rows, want 0", limit, len(visits))
+		}
 	}
 }
