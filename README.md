@@ -38,11 +38,18 @@ code 1.
   total (every visit ever, deleted ones included) and the five most recent.
   `HEAD /` is answered but not counted.
 - `GET /api/status` — JSON `{response, env, visits}`; the client script polls
-  it every 5s to keep the on-page counter live
+  it every 5s to keep the on-page counter live, except while the tab is hidden
 - `GET /health` — liveness/readiness probe (returns `ok`)
-- `GET /assets/<fingerprint>/app.css`, `GET /assets/<fingerprint>/app.js` —
-  compiled front-end assets, cached for a year and never revalidated. This is
-  the only way assets are served; there are no unversioned paths.
+- `GET /assets/<fingerprint>/app.css`, `.../app.js`, `.../favicon.svg` —
+  front-end assets, cached for a year and never revalidated. This is the only
+  way assets are served; there are no unversioned paths.
+
+Every response carries `X-Content-Type-Options`, `Referrer-Policy` and a
+`Content-Security-Policy`. The policy allows only scripts, styles, images and
+requests from this origin, so inline scripts and styles, web fonts and CDNs are
+blocked until `contentSecurityPolicy` in `web/server.go` allows them. HTTPS, and
+the `Strict-Transport-Security` header with it, is left to whatever sits in
+front of the app.
 
 ## Front-end pipeline
 

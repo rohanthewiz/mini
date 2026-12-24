@@ -109,9 +109,13 @@ func TestRootEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolving asset URLs: %v", err)
 	}
-	if !strings.Contains(body, pa.CSSURL) || !strings.Contains(body, pa.JSURL) {
-		t.Fatalf("page does not reference fingerprinted assets (%s, %s); body:\n%s",
-			pa.CSSURL, pa.JSURL, body)
+	for _, url := range []string{pa.CSSURL, pa.JSURL, pa.IconURL} {
+		if !strings.Contains(body, url) {
+			t.Fatalf("page does not reference fingerprinted asset %s; body:\n%s", url, body)
+		}
+	}
+	if !strings.Contains(body, `<html lang="en">`) {
+		t.Fatalf("page does not declare its language; body:\n%s", body)
 	}
 }
 
@@ -226,7 +230,7 @@ func TestAssetConditionalRequest(t *testing.T) {
 		t.Fatalf("resolving asset URLs: %v", err)
 	}
 
-	for _, path := range []string{pa.CSSURL, pa.JSURL} {
+	for _, path := range []string{pa.CSSURL, pa.JSURL, pa.IconURL} {
 		first, full := get(t, base+path)
 		etag := first.Header.Get("ETag")
 		if etag == "" {
@@ -267,7 +271,7 @@ func TestFingerprintedAssetURLs(t *testing.T) {
 		t.Fatalf("resolving asset URLs: %v", err)
 	}
 
-	for _, url := range []string{pa.CSSURL, pa.JSURL} {
+	for _, url := range []string{pa.CSSURL, pa.JSURL, pa.IconURL} {
 		resp, body := get(t, base+url)
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("%s: status = %d, want 200", url, resp.StatusCode)
@@ -312,7 +316,7 @@ func TestStaleFingerprintServesCurrentAsset(t *testing.T) {
 func TestUnversionedAssetPathsAreGone(t *testing.T) {
 	base, _ := startTestServer(t)
 
-	for _, path := range []string{"/assets/app.css", "/assets/app.js"} {
+	for _, path := range []string{"/assets/app.css", "/assets/app.js", "/assets/favicon.svg"} {
 		resp, _ := get(t, base+path)
 		if resp.StatusCode != http.StatusNotFound {
 			t.Fatalf("%s: status = %d, want 404", path, resp.StatusCode)
@@ -390,6 +394,48 @@ func TestAssetEndpoints(t *testing.T) {
 	// Minified output must not retain TypeScript syntax.
 	if strings.Contains(body, "interface ") || strings.Contains(body, ": Promise<") {
 		t.Fatalf("JS still contains TypeScript syntax; got:\n%s", body)
+	}
+
+	resp, _ = get(t, base+pa.IconURL)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("icon status = %d, want 200", resp.StatusCode)
+	}
+	// Exact, because nosniff makes the browser take it at its word.
+	if ct := resp.Header.Get("Content-Type"); ct != "image/svg+xml" {
+		t.Fatalf("icon content-type = %q, want image/svg+xml", ct)
+	}
+}
+
+// TestSecurityHeaders: every response carries the headers, whatever produced
+// it, including a 404 that no handler of ours ran for.
+func TestSecurityHeaders(t *testing.T) {
+	base, _ := startTestServer(t)
+
+	pa, err := assetURLs()
+	if err != nil {
+		t.Fatalf("resolving asset URLs: %v", err)
+	}
+
+	for path, status := range map[string]int{
+		"/":           http.StatusOK,
+		"/health":     http.StatusOK,
+		"/api/status": http.StatusOK,
+		pa.JSURL:      http.StatusOK,
+		"/no-such":    http.StatusNotFound,
+	} {
+		resp, _ := get(t, base+path)
+		if resp.StatusCode != status {
+			t.Errorf("%s: status = %d, want %d", path, resp.StatusCode, status)
+		}
+		for name, want := range map[string]string{
+			"Content-Security-Policy": contentSecurityPolicy,
+			"X-Content-Type-Options":  "nosniff",
+			"Referrer-Policy":         "same-origin",
+		} {
+			if got := resp.Header.Get(name); got != want {
+				t.Errorf("%s: %s = %q, want %q", path, name, got, want)
+			}
+		}
 	}
 }
 

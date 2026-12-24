@@ -243,6 +243,15 @@ func jsHandler(ctx rweb.Context) error {
 	return serveAsset(ctx, asset, rweb.JS)
 }
 
+// faviconHandler serves the site icon. rweb has no helper for SVG, so the send
+// function sets the content type itself.
+func faviconHandler(ctx rweb.Context) error {
+	return serveAsset(ctx, assets.Favicon(), func(ctx rweb.Context, body string) error {
+		ctx.Response().SetHeader(consts.HeaderContentType, consts.MIMESVG)
+		return ctx.WriteString(body)
+	})
+}
+
 // envName reports the deployment environment, defaulting to "dev" so the page
 // always has something meaningful to display.
 func envName() string {
@@ -256,8 +265,9 @@ func envName() string {
 // passed in rather than read inside landingPage so the render stays a pure
 // function of its inputs.
 type pageAssets struct {
-	CSSURL string
-	JSURL  string
+	CSSURL  string
+	JSURL   string
+	IconURL string
 }
 
 // assetURLs resolves the fingerprinted URLs for this build. Called once at
@@ -279,7 +289,7 @@ func assetURLs() (pageAssets, error) {
 		return pageAssets{}, serr.Wrap(err, "getting compiled JS")
 	}
 
-	return pageAssets{CSSURL: css.URL, JSURL: js.URL}, nil
+	return pageAssets{CSSURL: css.URL, JSURL: js.URL, IconURL: assets.Favicon().URL}, nil
 }
 
 // landingPage builds the full HTML document with element. The builder comes
@@ -288,7 +298,9 @@ func landingPage(visitCount int, recentVisits []store.Visit, pa pageAssets) stri
 	b := element.AcquireBuilder()
 	defer element.ReleaseBuilder(b)
 
-	b.Html().R(
+	// lang tells screen readers which pronunciation rules to use, and browsers
+	// whether to offer a translation.
+	b.Html("lang", "en").R(
 		b.Head().R(
 			b.Meta("charset", "utf-8"),
 			b.Meta("name", "viewport", "content", "width=device-width, initial-scale=1"),
@@ -296,6 +308,9 @@ func landingPage(visitCount int, recentVisits []store.Visit, pa pageAssets) stri
 			// Fingerprinted URLs: a new build changes the path, so the
 			// browser fetches the new bytes without any cache busting of ours.
 			b.Link("rel", "stylesheet", "href", pa.CSSURL),
+			// Naming the icon also stops browsers asking for /favicon.ico,
+			// which does not exist.
+			b.Link("rel", "icon", "type", consts.MIMESVG, "href", pa.IconURL),
 			// defer: execute after parse, so the script can touch the DOM
 			// immediately without a DOMContentLoaded listener.
 			b.Script("src", pa.JSURL, "defer", "defer").R(),

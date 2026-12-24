@@ -5,8 +5,9 @@
 //
 //	styles.styl --(go-styl)--> compressed CSS   served at /assets/<fp>/app.css
 //	app.ts      --(esbuild)--> minified JS      served at /assets/<fp>/app.js
+//	favicon.svg --(as is)----> SVG              served at /assets/<fp>/favicon.svg
 //
-// <fp> is a fingerprint of the compiled output, so each URL names one exact
+// <fp> is a fingerprint of the served output, so each URL names one exact
 // build and can be cached forever. It is the only way the assets are served —
 // there are no unversioned routes — see the web package.
 package assets
@@ -66,6 +67,13 @@ var stylusSrc string
 //go:embed app.ts
 var typeScriptSrc string
 
+// The icon is an SVG so that one small file is sharp at every size. Its blue is
+// the stylesheet's accent-text, written out: a separate file cannot share the
+// Stylus variable, so change the two together.
+//
+//go:embed favicon.svg
+var faviconSrc string
+
 // Each asset compiles exactly once per process. sync.OnceValues caches both
 // the output and the error, so handlers can call CSS()/JS() freely — the
 // embedded sources cannot change at runtime, so there is nothing to
@@ -73,6 +81,9 @@ var typeScriptSrc string
 var (
 	compiledCSS = sync.OnceValues(compileCSS)
 	compiledJS  = sync.OnceValues(compileJS)
+
+	// Nothing to compile, but the fingerprint is still worth hashing only once.
+	favicon = sync.OnceValue(func() Asset { return newAsset(faviconSrc, "favicon.svg") })
 )
 
 // CSS returns the compiled, compressed stylesheet with its cache metadata.
@@ -80,6 +91,10 @@ func CSS() (Asset, error) { return compiledCSS() }
 
 // JS returns the transpiled, minified client script with its cache metadata.
 func JS() (Asset, error) { return compiledJS() }
+
+// Favicon returns the site icon with its cache metadata. Unlike CSS and JS it
+// has no compile step, so it cannot fail.
+func Favicon() Asset { return favicon() }
 
 func compileCSS() (Asset, error) {
 	// Pretty:false (the zero value) emits compressed CSS, so minification

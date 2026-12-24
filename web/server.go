@@ -9,6 +9,7 @@ import (
 
 	"github.com/rohanthewiz/logger"
 	"github.com/rohanthewiz/rweb"
+	"github.com/rohanthewiz/rweb/consts"
 	"github.com/rohanthewiz/serr"
 
 	"mini/store"
@@ -75,6 +76,40 @@ func (s *Server) Shutdown(budget time.Duration) error {
 	return nil
 }
 
+// contentSecurityPolicy lists everything the page may load or do; the browser
+// refuses the rest. It is the second line of defense behind escaping: markup
+// that does get injected cannot run a script, submit a form, or call out.
+//
+// It starts from nothing ('none') and allows this origin back for what the page
+// uses, so a new kind of resource (a font, an inline style, a CDN) is blocked
+// until it is added here. If something fails to load, look here first.
+//
+//	script-src, style-src, img-src   app.js, app.css, the icon
+//	connect-src                      fetch("/api/status")
+//	base-uri, form-action            not covered by default-src; the page has neither
+//	frame-ancestors                  not covered either; no site may frame the page
+const contentSecurityPolicy = "default-src 'none'; " +
+	"script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; " +
+	"base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+// securityHeaders is middleware that sets the browser security headers on every
+// response. All of them, not only the page: the headers cost nothing elsewhere,
+// nosniff matters most on the assets, and a route added later is covered without
+// anyone having to remember. They are set before Next, so a handler can still
+// replace one.
+//
+// Strict-Transport-Security is left out on purpose. The app serves plain HTTP,
+// where browsers ignore that header; it belongs to whatever terminates TLS.
+func securityHeaders(ctx rweb.Context) error {
+	res := ctx.Response()
+	res.SetHeader(consts.HeaderContentSecurityPolicy, contentSecurityPolicy)
+	// Take the declared content type as final instead of guessing from the body.
+	res.SetHeader(consts.HeaderXContentTypeOptions, "nosniff")
+	// Do not tell other sites which page a visitor came from.
+	res.SetHeader(consts.HeaderReferrerPolicy, "same-origin")
+	return ctx.Next()
+}
+
 // newServer builds a configured rweb server with all routes registered.
 // The store is injected (rather than reached for globally) so tests can run
 // the full route table against a temp-dir database.
@@ -89,6 +124,7 @@ func newServer(opts rweb.ServerOptions, st *store.Store) *rweb.Server {
 	if opts.Verbose {
 		s.Use(rweb.RequestInfo)
 	}
+	s.Use(securityHeaders)
 
 	// Asset URLs are fixed for the life of the process, so they are resolved
 	// here rather than on every render. A failure is logged rather than fatal:
@@ -114,8 +150,8 @@ func newServer(opts rweb.ServerOptions, st *store.Store) *rweb.Server {
 	s.Get("/", h.rootHandler)
 	s.Get("/api/status", h.statusHandler)
 
-	// Compiled front-end assets: Stylus -> CSS via go-styl, TypeScript ->
-	// minified JS via esbuild, both in-process (see the assets package).
+	// Front-end assets: Stylus -> CSS via go-styl and TypeScript -> minified JS
+	// via esbuild, both in-process, plus the icon (see the assets package).
 	//
 	// Fingerprinted paths only. The unversioned ones were dropped once the
 	// rendered page stopped referencing them: keeping a second URL for the
@@ -124,6 +160,7 @@ func newServer(opts rweb.ServerOptions, st *store.Store) *rweb.Server {
 	// serveAsset).
 	s.Get("/assets/:"+assetVersionParam+"/app.css", cssHandler)
 	s.Get("/assets/:"+assetVersionParam+"/app.js", jsHandler)
+	s.Get("/assets/:"+assetVersionParam+"/favicon.svg", faviconHandler)
 
 	return s
 }

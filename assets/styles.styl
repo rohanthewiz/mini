@@ -4,6 +4,9 @@
 
 // Design tokens — change these and every derived value below recalculates.
 accent = #0af
+// The accent is too light to read as text on these backgrounds (about 2.5:1, and
+// even large text needs 3:1), so it stays on decoration and text uses this.
+accent-text = darken(accent, 30%)
 ink = #223
 paper = #fafafa
 radius = 6px
@@ -12,7 +15,9 @@ pad = 1rem
 // Shared "card" chrome. A mixin (rather than a class) keeps the HTML free of
 // presentational class names — each component mixes the look in directly.
 card()
-  background lighten(paper, 2%)
+  // 2, not 2%: a percentage is relative to the lightness left before white, and
+  // 2% of the little that paper has left rounds to no change at all.
+  background lighten(paper, 2)
   border 1px solid darken(paper, 8%)
   border-radius radius
   padding pad
@@ -26,7 +31,7 @@ body
   padding 0 pad
 
 h1
-  color darken(accent, 30%)
+  color accent-text
   border-bottom 2px solid accent
   padding-bottom (pad / 2)
 
@@ -42,7 +47,7 @@ h1
     .num
       font-size 2rem
       font-weight 700
-      color accent
+      color accent-text
 
     .label
       font-size 0.85rem
