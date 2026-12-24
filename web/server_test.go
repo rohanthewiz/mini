@@ -23,7 +23,7 @@ import (
 func startTestServer(t testing.TB, opts ...store.Option) (baseURL string, st *store.Store) {
 	t.Helper()
 
-	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"), opts...)
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"), store.KeepAll, opts...)
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -430,7 +430,7 @@ func TestLandingPageEscapesPath(t *testing.T) {
 // once the request has been answered: main closes the store on the strength
 // of that.
 func TestShutdownWaitsForRequests(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"), store.KeepAll)
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}

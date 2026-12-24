@@ -83,6 +83,32 @@ func eventually(t *testing.T, what string, cond func() bool) {
 	t.Fatalf("timed out waiting for: %s", what)
 }
 
+// freeAddr reserves a free loopback port, then releases it for the app.
+func freeAddr(t *testing.T) string {
+	t.Helper()
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer l.Close()
+	return l.Addr().String()
+}
+
+// waitHealthy waits for the app at addr to answer its health check.
+func waitHealthy(t *testing.T, addr string) {
+	t.Helper()
+
+	eventually(t, "app to answer /health", func() bool {
+		resp, err := http.Get("http://" + addr + "/health")
+		if err != nil {
+			return false
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode == http.StatusOK
+	})
+}
+
 // TestExitsWhenPortIsTaken: a server that cannot bind must end the process
 // with a failure code, so that whatever supervises it notices. It used to log
 // the error and stay up, serving nothing.
@@ -109,24 +135,10 @@ func TestExitsWhenPortIsTaken(t *testing.T) {
 //	client: "GET / HTTP/1.1\r\n" ────────────────> "Host: ...\r\n\r\n" ─> 200
 //	app:                          SIGTERM, drain ........................ close store
 func TestSIGTERMDrainsThenClosesStore(t *testing.T) {
-	// Reserve a free port, then release it for the app.
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	addr := l.Addr().String()
-	_ = l.Close()
-
+	addr := freeAddr(t)
 	dbPath := filepath.Join(t.TempDir(), "test.db")
 	app := startApp(t, addr, dbPath)
-	eventually(t, "app to answer /health", func() bool {
-		resp, getErr := http.Get("http://" + addr + "/health")
-		if getErr != nil {
-			return false
-		}
-		_ = resp.Body.Close()
-		return resp.StatusCode == http.StatusOK
-	})
+	waitHealthy(t, addr)
 
 	conn, err := net.Dial("tcp", addr)
 	if err != nil {
@@ -170,12 +182,93 @@ func TestSIGTERMDrainsThenClosesStore(t *testing.T) {
 		t.Fatalf("exit code = %d, want 0", code)
 	}
 
-	st, err := store.Open(dbPath)
+	st, err := store.Open(dbPath, store.KeepAll)
 	if err != nil {
 		t.Fatalf("reopening store: %v", err)
 	}
 	defer st.Close()
 	if count := st.VisitCount(); count != 1 {
 		t.Fatalf("visits on disk = %d, want 1", count)
+	}
+}
+
+// TestMaxVisitsFromEnv: unset means the default, and anything that is not a
+// whole number of visits is refused rather than replaced by it.
+func TestMaxVisitsFromEnv(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want int
+		ok   bool
+	}{
+		{"", defaultMaxVisits, true},
+		{"0", store.KeepAll, true},
+		{"250", 250, true},
+		{"-1", 0, false},
+		{"1e6", 0, false},
+		{"100,000", 0, false},
+	} {
+		t.Run(tc.raw, func(t *testing.T) {
+			t.Setenv("MAX_VISITS", tc.raw)
+
+			got, err := maxVisitsFromEnv()
+			if (err == nil) != tc.ok {
+				t.Fatalf("err = %v, want ok = %v", err, tc.ok)
+			}
+			if got != tc.want {
+				t.Fatalf("got %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestInvalidMaxVisitsExits: the app refuses to start on a bad cap, and does so
+// before it opens the database, let alone prunes it.
+func TestInvalidMaxVisitsExits(t *testing.T) {
+	t.Setenv("MAX_VISITS", "lots") // the app inherits it
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+
+	app := startApp(t, "127.0.0.1:0", dbPath)
+	if code := waitExit(t, app, 15*time.Second); code != 1 {
+		t.Fatalf("exit code = %d, want 1", code)
+	}
+	if _, err := os.Stat(dbPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("database was touched despite the invalid cap: %v", err)
+	}
+}
+
+// TestMaxVisitsReachesStore checks the wiring: MAX_VISITS caps what the running
+// app leaves on disk, while the total still covers every visit.
+func TestMaxVisitsReachesStore(t *testing.T) {
+	t.Setenv("MAX_VISITS", "2")
+	addr := freeAddr(t)
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+
+	app := startApp(t, addr, dbPath)
+	waitHealthy(t, addr)
+	for range 5 {
+		resp, err := http.Get("http://" + addr + "/")
+		if err != nil {
+			t.Fatalf("GET /: %v", err)
+		}
+		_ = resp.Body.Close()
+	}
+	if err := app.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("sending SIGTERM: %v", err)
+	}
+	if code := waitExit(t, app, 15*time.Second); code != 0 {
+		t.Fatalf("exit code = %d, want 0", code)
+	}
+
+	st, err := store.Open(dbPath, store.KeepAll)
+	if err != nil {
+		t.Fatalf("reopening store: %v", err)
+	}
+	defer st.Close()
+	rows, err := st.RecentVisits(10)
+	if err != nil {
+		t.Fatalf("recent visits: %v", err)
+	}
+	if len(rows) != 2 || st.VisitCount() != 5 {
+		t.Fatalf("rows = %d, count = %d; want 2 and 5", len(rows), st.VisitCount())
 	}
 }

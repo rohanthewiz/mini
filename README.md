@@ -16,21 +16,27 @@ go run .
 
 The server listens on `:8000` by default.
 
-| Env var   | Default   | Purpose                                        |
-|-----------|-----------|------------------------------------------------|
-| `PORT`    | `8000`    | Listen port                                     |
-| `ENV`     | `dev`     | Environment name, reported by `/api/status`     |
-| `DB_PATH` | `mini.db` | bytdb database file; one process at a time      |
+| Env var      | Default   | Purpose                                               |
+|--------------|-----------|-------------------------------------------------------|
+| `PORT`       | `8000`    | Listen port                                           |
+| `ENV`        | `dev`     | Environment name, reported by `/api/status`           |
+| `DB_PATH`    | `mini.db` | bytdb database file; one process at a time            |
+| `MAX_VISITS` | `100000`  | Visits to keep; older ones are deleted. `0` keeps all |
+
+`MAX_VISITS` also applies to visits already in the file: starting with a lower
+value deletes the ones past it. A value that is not a whole number stops the
+app before it opens the database.
 
 On SIGINT or SIGTERM the server stops accepting connections and gives requests
 in progress up to 8s to finish; then the store commits what is queued and
-closes. If the server cannot start (port in use, say), the process exits with
+closes. If the app cannot start (port in use, say), the process exits with
 code 1.
 
 ## Endpoints
 
 - `GET /` — server-rendered landing page: records the visit, shows the running
-  total and the five most recent visits. `HEAD /` is answered but not counted.
+  total (every visit ever, deleted ones included) and the five most recent.
+  `HEAD /` is answered but not counted.
 - `GET /api/status` — JSON `{response, env, visits}`; the client script polls
   it every 5s to keep the on-page counter live
 - `GET /health` — liveness/readiness probe (returns `ok`)
@@ -76,14 +82,21 @@ corrects itself instead of being cached for a year.
 ## Storage
 
 One `visits` table in bytdb, an embedded relational engine over a single
-ordered keyspace. Two things shape the `store` package:
+ordered keyspace. Three things shape the `store` package:
 
 - **Writes are batched, never on the request goroutine.** `RecordVisit`
   enqueues and returns; a single writer goroutine folds up to 256 queued
   visits into one transaction, so one fsync is amortized across the batch.
   `Flush()` is a FIFO barrier for read-your-writes.
-- **The count is an atomic**, seeded by one scan at `Open`. Counting by
-  scanning was ~160ns/row; this is O(1) at any table size.
+- **The count is an atomic**, seeded at `Open` from the id sequence, whose last
+  value is the number of visits ever recorded. Counting by scanning was
+  ~160ns/row; this is O(1) at any table size.
+- **Only the newest `MAX_VISITS` are kept.** Each batch deletes the visits it
+  pushes past the cap, in the same transaction, so pruning adds no fsync and
+  needs no timer. bytdb reclaims the space when it compacts its log; since it
+  only does so once the log has doubled since the last start, `Open` also
+  compacts a log over 32MB, so frequent restarts cannot let the file grow
+  without end.
 
 `RecentVisits` is a reverse primary-key scan — the id is sequence-issued, so
 "newest first" needs no index and no sort.

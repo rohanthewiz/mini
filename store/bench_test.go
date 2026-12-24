@@ -60,7 +60,7 @@ func benchOpts(sets ...[]Option) []Option {
 func openBenchStore(b *testing.B, rows int) *Store {
 	b.Helper()
 
-	st, err := Open(filepath.Join(b.TempDir(), "bench.db"), bytdb.WithSyncNever())
+	st, err := Open(filepath.Join(b.TempDir(), "bench.db"), KeepAll, bytdb.WithSyncNever())
 	if err != nil {
 		b.Fatalf("open store: %v", err)
 	}
@@ -118,11 +118,46 @@ func BenchmarkRecordVisitEnqueue(b *testing.B) {
 func BenchmarkRecordVisitSustainedDurable(b *testing.B) {
 	for _, mode := range writeModes {
 		b.Run("mode="+mode.name, func(b *testing.B) {
-			st, err := Open(filepath.Join(b.TempDir(), "bench.db"), mode.opts...)
+			st, err := Open(filepath.Join(b.TempDir(), "bench.db"), KeepAll, mode.opts...)
 			if err != nil {
 				b.Fatalf("open store: %v", err)
 			}
 			b.Cleanup(func() { _ = st.Close() })
+
+			for b.Loop() {
+				if err := st.RecordVisit("/bench"); err != nil {
+					if err = st.Flush(); err != nil {
+						b.Fatal(err)
+					}
+					if err = st.RecordVisit("/bench"); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkRecordVisitAtCap measures what retention adds to a sustained durable
+// visit. The capped store is full before measuring starts, so every batch
+// deletes as many rows as it inserts; the other one only inserts.
+func BenchmarkRecordVisitAtCap(b *testing.B) {
+	const maxVisits = 1000
+
+	for _, mode := range []struct {
+		name      string
+		maxVisits int
+	}{
+		{"keep-all", KeepAll},
+		{"capped", maxVisits},
+	} {
+		b.Run(mode.name, func(b *testing.B) {
+			st, err := Open(filepath.Join(b.TempDir(), "bench.db"), mode.maxVisits)
+			if err != nil {
+				b.Fatalf("open store: %v", err)
+			}
+			b.Cleanup(func() { _ = st.Close() })
+			seedVisits(b, st, maxVisits)
 
 			for b.Loop() {
 				if err := st.RecordVisit("/bench"); err != nil {
@@ -176,7 +211,7 @@ func BenchmarkVisitCommitDirectParallel(b *testing.B) {
 	for _, mode := range writeModes {
 		for _, sync := range syncModes {
 			b.Run("mode="+mode.name+"/"+sync.name, func(b *testing.B) {
-				st, err := Open(filepath.Join(b.TempDir(), "bench.db"),
+				st, err := Open(filepath.Join(b.TempDir(), "bench.db"), KeepAll,
 					benchOpts(mode.opts, sync.opts)...)
 				if err != nil {
 					b.Fatalf("open store: %v", err)
