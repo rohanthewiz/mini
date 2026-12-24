@@ -24,7 +24,13 @@ certs/
 mini
 app
 
+# Local bytdb database (and sidecar files): not source, and every visit to a
+# locally running app would invalidate the COPY layer
+mini.db*
+
 # Docker / docs (not needed inside the image)
+ai_docs/
+.github/
 Dockerfile
 .dockerignore
 README.md
