@@ -35,9 +35,15 @@ type handlers struct {
 // enqueue (~ns) — the commit happens on the store's batch writer, so the
 // page never waits on an fsync. A shed visit (queue full) is logged, not
 // surfaced: analytics loss should not fail the page.
+//
+// HEAD requests land here too (rweb answers them from the GET route) but are
+// not counted: they come from uptime monitors and link checkers, not from
+// someone looking at the page.
 func (h handlers) rootHandler(ctx rweb.Context) error {
-	if err := h.st.RecordVisit(ctx.Request().Path()); err != nil {
-		logger.LogErr(err, "recording visit")
+	if ctx.Request().Method() != http.MethodHead {
+		if err := h.st.RecordVisit(ctx.Request().Path()); err != nil {
+			logger.LogErr(err, "recording visit")
+		}
 	}
 
 	visitCount := h.st.VisitCount()
@@ -321,7 +327,11 @@ func landingPage(visitCount int, recentVisits []store.Visit, pa pageAssets) stri
 						b.Tr().R(
 							b.Td().F("%d", v.ID),
 							b.Td().T(v.At.Format("2006-01-02 15:04:05")),
-							b.Td().T(v.Path),
+							// TE escapes; T would not. The path comes from the
+							// request, so as raw HTML it would be stored XSS
+							// as soon as a route with free-form paths records
+							// visits.
+							b.Td().TE(v.Path),
 						)
 					}),
 				),

@@ -10,6 +10,9 @@ env:
   # @latest would silently move under CI and turn an upstream change into a
   # failure on an unrelated PR. Bump deliberately.
   TSGO_VERSION: v0.0.0-20260731182708-5b1047d10d32
+  # Pinned for the same reason: a new release may add checks.
+  STATICCHECK_VERSION: v0.8.2
+  GOVULNCHECK_VERSION: v1.11.0
 
 jobs:
   go:
@@ -22,12 +25,70 @@ jobs:
         with:
           go-version-file: go.mod
 
+      # gofmt -l only lists files and always exits 0, so fail on any output.
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Not gofmt-ed:"; echo "$unformatted"
+            exit 1
+          fi
+
       - run: go build ./...
       - run: go vet ./...
+      - run: go run honnef.co/go/tools/cmd/staticcheck@$STATICCHECK_VERSION ./...
       # -race because the store's batch writer and the status cache are both
       # concurrent by design; a data race there is the failure that would not
       # show up in a plain test run.
       - run: go test -race ./...
+
+  # A job of its own because it can fail with no change to the code: the tool is
+  # pinned, but the vulnerability database it reads is not. Separate, such a
+  # failure is easy to tell from a broken build. The usual fix is a newer Go
+  # patch release in go.mod.
+  vulncheck:
+    name: Known vulnerabilities
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - run: go run golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK_VERSION ./...
+
+  docker:
+    name: Docker image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - run: docker build --build-arg BUILD_NUMBER=${{ github.run_number }} -t mini .
+
+      # Building proves little about an image that runs as non-root and writes
+      # to a volume, so run it: record a visit, stop it the way an orchestrator
+      # would, and check that a second container on the same volume still has
+      # that visit.
+      - name: Smoke test
+        run: |
+          start() {
+            docker run -d --name mini -p 8000:8000 -v mini-data:/data mini
+            curl -fsS --retry 15 --retry-delay 1 --retry-all-errors localhost:8000/health
+          }
+
+          start
+          curl -fsS -o /dev/null localhost:8000/
+          docker stop mini
+          test "$(docker inspect -f '{{.State.ExitCode}}' mini)" = 0
+          docker rm mini
+
+          start
+          curl -fsS localhost:8000/api/status | tee /dev/stderr | grep -q '"visits":1'
+
+      - name: Container log
+        if: failure()
+        run: docker logs mini
 
   typecheck:
     name: Type-check app.ts

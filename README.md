@@ -20,12 +20,17 @@ The server listens on `:8000` by default.
 |-----------|-----------|------------------------------------------------|
 | `PORT`    | `8000`    | Listen port                                     |
 | `ENV`     | `dev`     | Environment name, reported by `/api/status`     |
-| `DB_PATH` | `mini.db` | bytdb database file                             |
+| `DB_PATH` | `mini.db` | bytdb database file; one process at a time      |
+
+On SIGINT or SIGTERM the server stops accepting connections and gives requests
+in progress up to 8s to finish; then the store commits what is queued and
+closes. If the server cannot start (port in use, say), the process exits with
+code 1.
 
 ## Endpoints
 
 - `GET /` — server-rendered landing page: records the visit, shows the running
-  total and the five most recent visits
+  total and the five most recent visits. `HEAD /` is answered but not counted.
 - `GET /api/status` — JSON `{response, env, visits}`; the client script polls
   it every 5s to keep the on-page counter live
 - `GET /health` — liveness/readiness probe (returns `ok`)
@@ -91,7 +96,9 @@ package doc.
 
 ## Performance
 
-Measured on an Apple M3 (8 cores), full HTTP round-trips:
+Measured on an Apple M3 (8 cores), full HTTP round-trips. The numbers date from
+July 2026 and predate the upgrade to rweb v0.6.0, bytdb v0.27.0 and element
+v0.9.0:
 
 | Path                              | Cost                          |
 |-----------------------------------|-------------------------------|
@@ -117,8 +124,10 @@ go test ./... -bench . -run '^$'
 tsgo --noEmit -p assets   # type-check the client script
 ```
 
-CI (`.github/workflows/ci.yml`) runs the build, `go vet`, `go test -race`, and
-the type check on every push to `main` and every pull request.
+CI (`.github/workflows/ci.yml`) runs on every push to `main` and every pull
+request: `gofmt`, the build, `go vet`, `staticcheck`, `go test -race`,
+`govulncheck`, the type check, and a Docker build whose image is started,
+stopped, and restarted on the same volume.
 
 Benchmarks turn off per-request logging (`startTestServer` sets
 `Verbose: !isBench`), so `ns/op` lines are not buried in stdout. The first
@@ -129,7 +138,11 @@ iteration of the parallel benchmarks reads high — temp-dir warm-up; use
 
 ```sh
 docker build -t mini .
-docker run --rm -p 8000:8000 mini
+docker run --rm -p 8000:8000 -v mini-data:/data mini
 ```
 
-Alpine-based, non-root (uid 1001), static `CGO_ENABLED=0` binary.
+Alpine-based, non-root (uid 1001), static `CGO_ENABLED=0` binary. The database
+lives in `/data`; the named volume keeps it when the container is replaced. To
+mount a host directory instead, make it writable by uid 1001. Add
+`--build-arg BUILD_NUMBER=...` to have the build identify itself in the startup
+log.

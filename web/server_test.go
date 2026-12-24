@@ -31,8 +31,8 @@ func startTestServer(t testing.TB, opts ...store.Option) (baseURL string, st *st
 
 	// Tests keep per-request logging (it is only surfaced when a test fails,
 	// where it is exactly the diagnostic you want); benchmarks turn it off,
-	// since rweb.RequestInfo prints straight to stdout and would otherwise
-	// interleave with — and bury — the ns/op lines.
+	// since a log line per request would bury the ns/op lines and add its own
+	// cost to them.
 	_, isBench := t.(*testing.B)
 
 	ready := make(chan struct{}, 1)
@@ -390,5 +390,117 @@ func TestAssetEndpoints(t *testing.T) {
 	// Minified output must not retain TypeScript syntax.
 	if strings.Contains(body, "interface ") || strings.Contains(body, ": Promise<") {
 		t.Fatalf("JS still contains TypeScript syntax; got:\n%s", body)
+	}
+}
+
+// TestHeadIsNotAVisit: rweb answers HEAD from the GET route, so without a
+// check in the handler every uptime probe would raise the visit count.
+func TestHeadIsNotAVisit(t *testing.T) {
+	base, st := startTestServer(t)
+
+	resp, err := http.Head(base + "/")
+	if err != nil {
+		t.Fatalf("HEAD /: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if count := st.VisitCount(); count != 0 {
+		t.Fatalf("visit count after HEAD = %d, want 0", count)
+	}
+}
+
+// TestLandingPageEscapesPath: a visit's path is request data, so it must reach
+// the page as text. No current route can record such a path; this is for the
+// next one that can.
+func TestLandingPageEscapesPath(t *testing.T) {
+	page := landingPage(1, []store.Visit{{ID: 1, Path: "/<script>alert(1)</script>"}}, pageAssets{})
+
+	if strings.Contains(page, "<script>alert") {
+		t.Fatalf("path rendered as markup:\n%s", page)
+	}
+	if !strings.Contains(page, "/&lt;script&gt;alert(1)&lt;/script&gt;") {
+		t.Fatalf("escaped path missing from page:\n%s", page)
+	}
+}
+
+// TestShutdownWaitsForRequests holds a request open in its handler across a
+// Shutdown. Run must return as soon as the shutdown begins, and Shutdown only
+// once the request has been answered: main closes the store on the strength
+// of that.
+func TestShutdownWaitsForRequests(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	ready := make(chan struct{}, 1)
+	srv := &Server{
+		rw:   newServer(rweb.ServerOptions{ReadyChan: ready}, st),
+		addr: "127.0.0.1:0",
+	}
+	started, release := make(chan struct{}), make(chan struct{})
+	srv.rw.Get("/slow", func(ctx rweb.Context) error {
+		close(started)
+		<-release
+		return ctx.WriteString("finished")
+	})
+
+	runErr := make(chan error, 1)
+	go func() { runErr <- srv.Run() }()
+	await(t, "server to be ready", ready)
+
+	// Not the get helper: it calls t.Fatal, which only the test's own
+	// goroutine may do.
+	type result struct {
+		body string
+		err  error
+	}
+	answered := make(chan result, 1)
+	go func() {
+		resp, getErr := http.Get("http://" + srv.rw.GetListenAddr() + "/slow")
+		if getErr != nil {
+			answered <- result{err: getErr}
+			return
+		}
+		defer resp.Body.Close()
+		body, readErr := io.ReadAll(resp.Body)
+		answered <- result{string(body), readErr}
+	}()
+	await(t, "request to reach its handler", started)
+
+	shutErr := make(chan error, 1)
+	go func() { shutErr <- srv.Shutdown(10 * time.Second) }()
+
+	if err = await(t, "Run to return", runErr); err != nil {
+		t.Fatalf("Run() = %v, want nil after Shutdown", err)
+	}
+	select {
+	case err = <-shutErr:
+		t.Fatalf("Shutdown returned (%v) with a request still in progress", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(release)
+	if got := await(t, "response", answered); got.err != nil || got.body != "finished" {
+		t.Fatalf("request in progress got body %q, error %v", got.body, got.err)
+	}
+	if err = await(t, "Shutdown to return", shutErr); err != nil {
+		t.Fatalf("Shutdown() = %v, want nil", err)
+	}
+}
+
+// await receives from ch, failing the test rather than hanging it.
+func await[T any](t *testing.T, what string, ch <-chan T) T {
+	t.Helper()
+
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+		panic("unreachable")
 	}
 }
